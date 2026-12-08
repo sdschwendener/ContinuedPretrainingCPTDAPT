@@ -1,0 +1,16 @@
+[package]
+name = "cpt-dapt"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Continued pretraining and domain adaptation for a causal language model"
+
+[dependencies]
+anyhow = "1"
+candle-core = "0.9.2"
+candle-nn = "0.9.2"
+clap = { version = "4", features = ["derive"] }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
