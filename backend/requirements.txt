@@ -1,0 +1,7 @@
+# Install a hardware-appropriate PyTorch 2.9.1 build first.
+transformers==5.27.0
+peft==0.22.0
+accelerate==1.16.0
+sentencepiece==0.2.3
+protobuf==7.36.2
+mistral-common==1.13.1

@@ -1,3 +1,4 @@
+mod hugging_face;
 mod model;
 
 use std::{
@@ -38,6 +39,14 @@ enum Command {
     },
     /// Continue pretraining an existing checkpoint on a byte corpus.
     Train(Train),
+    /// Continue pretraining a Hugging Face SafeTensors checkpoint.
+    HfTrain(hugging_face::TrainArgs),
+    /// Measure next-token loss for a Hugging Face model or PEFT adapter.
+    HfEval(hugging_face::EvalArgs),
+    /// Merge a PEFT LoRA adapter into full Hugging Face SafeTensors weights.
+    HfMerge(hugging_face::MergeArgs),
+    /// Convert a local Hugging Face checkpoint to GGUF with llama.cpp.
+    ExportGguf(hugging_face::ExportArgs),
     /// Measure next-byte loss on a separate corpus.
     Eval {
         #[arg(long)]
@@ -297,6 +306,10 @@ fn main() -> Result<()> {
             &output,
         ),
         Command::Train(args) => train(args),
+        Command::HfTrain(args) => hugging_face::train(args),
+        Command::HfEval(args) => hugging_face::evaluate(args),
+        Command::HfMerge(args) => hugging_face::merge(args),
+        Command::ExportGguf(args) => hugging_face::export(args),
         Command::Eval { checkpoint, corpus } => {
             let mean = evaluate(&checkpoint, &corpus)?;
             println!("loss={mean:.6} perplexity={:.6}", mean.exp());

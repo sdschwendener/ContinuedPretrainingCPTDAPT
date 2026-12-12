@@ -1,2 +1,5 @@
 /target/
 /runs/
+
+/.venv/
+__pycache__/
