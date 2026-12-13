@@ -102,6 +102,16 @@ same tokenizer, evaluation text, and sequence length when comparing evaluation
 loss or token perplexity between checkpoints. Perplexities from different
 tokenizers are generally incomparable.
 
+`hf-train` uses a constant learning rate by default. Use `--lr-schedule linear`
+or `--lr-schedule cosine` for decay. Optional `--warmup-steps` counts optimizer
+steps and must be smaller than `--steps`.
+
+The CLI checks an adapter's recorded base and revision. Use `--allow-base-mismatch`
+for an intentional transfer, such as loading a separately packed NF4 copy.
+New local adapters also record a SHA-256 digest of the base config and weights.
+Checking it reads the local weights once more when loading the adapter.
+Replacement tokenizers must match the base token-to-ID mapping when available.
+
 LoRA saves a PEFT adapter by default. Use `--adapter` to evaluate it or
 continue training it against the original base. Default LoRA targets are
 linear modules, scoped to the text stack for multimodal models. Set
@@ -113,8 +123,23 @@ Training defaults to one process. Set `--processes N` for single-node data
 parallelism with one copy of the model per worker. CUDA workers use one
 visible GPU each and synchronize gradients with NCCL. CPU workers use
 Gloo. Effective batch size is `batch-size × gradient-accumulation × processes`.
-Each worker samples windows independently. The CLI publishes one checkpoint
+Each worker samples windows independently. The CLI publishes the final model
 after all workers succeed. Each GPU must fit its own model and activations.
+
+### Long runs
+
+For example, `--steps 500 --save-every 100 --output runs/domain` saves
+`runs/domain.step-100.pt` through `runs/domain.step-400.pt`. After an interruption,
+repeat the command with `--resume-from runs/domain.step-400.pt` using the latest
+completed step. Keep the same inputs, worker count, training settings and total
+steps. Each file contains trainable weights, AdamW, scheduler and per-worker
+random state. Only load trusted local files. Budget disk space for each snapshot,
+especially for full training. Existing snapshots are never overwritten.
+
+For large corpora, `--disk-backed` on `hf-train` and `hf-eval` tokenizes groups
+of complete lines into a temporary memory-mapped file per worker (8 bytes per
+token). Very long lines still need to fit in memory. Tokenization can differ
+at chunk boundaries, so keep this setting consistent when comparing scores.
 
 ### Four-bit LoRA on Qwen3.5
 

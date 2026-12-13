@@ -41,7 +41,8 @@ def fixtures():
         "phi": Phi3Config(**size, original_max_position_embeddings=128),
         "gemma": Gemma3TextConfig(**size, head_dim=8, sliding_window=32),
         "qwen": Qwen3_5Config(
-            text_config=dict(size, num_hidden_layers=4, head_dim=8, linear_key_head_dim=8, linear_value_head_dim=8,
+            text_config=dict(size, num_hidden_layers=4, head_dim=8, attention_dropout=0.1,
+                             linear_key_head_dim=8, linear_value_head_dim=8,
                              linear_num_key_heads=2, linear_num_value_heads=4,
                              layer_types=["linear_attention"] * 3 + ["full_attention"]),
             vision_config=vision, image_token_id=60, video_token_id=61,
@@ -89,12 +90,14 @@ def main():
         heldout = root / "eval.txt"
         heldout.write_text("rain can raise river levels.", encoding="utf-8")
 
-        def run(command, *arguments):
+        def run(command, *arguments, error=None):
             completed = subprocess.run(
                 [binary, command, "--python", sys.executable, *arguments],
                 env=env, text=True, capture_output=True,
             )
-            if completed.returncode:
+            if error:
+                assert completed.returncode and error in completed.stderr, completed.stderr
+            elif completed.returncode:
                 raise RuntimeError(completed.stdout + completed.stderr)
             return completed.stdout
 
@@ -118,9 +121,11 @@ def main():
                      "--processes", str(args.processes),
                      "--gradient-accumulation", "2", *common)
             adapter = root / f"{family}-adapter"
-            lora_options = ("--gradient-checkpointing",) if family == "qwen" else ()
             quant = ("--load-in-4bit",) if args.nf4 else ()
-            training_log = run("hf-train", *train, "--lora-rank", "2", "--output", adapter, *lora_options, *quant)
+            lora = ("hf-train", *train, "--lora-rank", "2", *quant)
+            if family == "qwen":
+                lora += ("--gradient-checkpointing", "--lr-schedule", "cosine", "--disk-backed", "--save-every", "1")
+            training_log = run(*lora, "--output", adapter)
             assert training_log.count("step=2 loss=") == 1
             if args.nf4:
                 assert "quantization=nf4" in training_log
@@ -128,6 +133,11 @@ def main():
             assert any("lora_B" in name and weights.count_nonzero().item()
                        for name, weights in adapter_weights.items())
             if family == "qwen":
+                assert "lr=5e-05" in training_log
+                resumed = root / "resumed"
+                run(*lora, "--resume-from", f"{adapter}.step-1.pt", "--output", resumed)
+                replay = load_file(resumed / "adapter_model.safetensors")
+                torch.testing.assert_close(replay, adapter_weights, rtol=0, atol=0)
                 assert all(".language_model." in name for name in adapter_weights)
                 for layer in ("linear_attn.in_proj_qkv", "self_attn.q_proj"):
                     assert any(layer in name and "lora_B" in name and weight.count_nonzero().item()
@@ -139,6 +149,8 @@ def main():
                 restored = auto.from_pretrained(merged, local_files_only=True).state_dict()
                 vision = {name: weight for name, weight in model.state_dict().items() if ".visual." in name}
                 assert vision and all(torch.equal(weight, restored[name]) for name, weight in vision.items())
+                run("hf-eval", "--model", merged, "--adapter", adapter, "--corpus", heldout,
+                    *common, error="adapter expects base")
             result = run("hf-eval", "--model", base, "--adapter", adapter, "--corpus", heldout, *common)
             assert "perplexity=" in result
             if args.nf4:
@@ -154,15 +166,29 @@ def main():
                 packed_model.save_pretrained(packed)
                 tokenizer.save_pretrained(packed)
                 assert "quantization=nf4" in run("hf-eval", "--model", packed,
-                                                 "--adapter", adapter, "--corpus", heldout, *common)
+                                                 "--adapter", adapter, "--allow-base-mismatch",
+                                                 "--corpus", heldout, *common)
             full = root / f"{family}-full"
             run("hf-train", *train, "--output", full)
-            assert "perplexity=" in run("hf-eval", "--model", full, "--corpus", heldout, *common)
+            full_eval = ("hf-eval", "--model", full, "--corpus", heldout, *common)
+            metrics = run(*full_eval).splitlines()[-1]
+            assert "perplexity=" in metrics
             reloaded = auto.from_pretrained(full, use_safetensors=True, local_files_only=True)
+            if family == "mixtral":
+                reloaded.config.output_router_logits = True
+                reloaded.config.save_pretrained(full)
+                assert run(*full_eval).splitlines()[-1] == metrics
             updated = reloaded.state_dict()
             assert any(not torch.equal(tensor, updated[name]) for name, tensor in model.state_dict().items())
 
+            if family == "qwen":
+                next(base.glob("model-*.safetensors")).write_bytes(b"replaced")
+                run("hf-eval", "--model", base, "--adapter", adapter, "--corpus", heldout,
+                    *common, error="base checkpoint contents changed")
+
             if family == "llama":
+                run("hf-train", *train, "--lora-rank", "2", "--lora-targets", "q_proj,typo",
+                    "--output", root / "invalid", error="unmatched LoRA target")
                 merged = root / "llama-merged"
                 run("hf-train", *train, "--adapter", adapter, "--merge-lora", "--output", merged)
                 assert "perplexity=" in run("hf-eval", "--model", merged, "--corpus", heldout, *common)

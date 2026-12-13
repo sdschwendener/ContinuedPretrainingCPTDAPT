@@ -39,6 +39,9 @@ pub struct ModelArgs {
     /// Local PEFT adapter to load on the specified base model.
     #[arg(long)]
     adapter: Option<PathBuf>,
+    /// Intentionally use an adapter with a different base checkpoint or revision.
+    #[arg(long, requires = "adapter")]
+    allow_base_mismatch: bool,
     /// A separate text-only tokenizer, if needed.
     #[arg(long)]
     tokenizer: Option<String>,
@@ -66,6 +69,9 @@ pub struct TrainArgs {
     /// UTF-8 training corpus.
     #[arg(long)]
     corpus: PathBuf,
+    /// Tokenize in chunks and sample from a temporary memory-mapped file.
+    #[arg(long)]
+    disk_backed: bool,
     /// New output directory for the model or adapter.
     #[arg(long)]
     output: PathBuf,
@@ -75,6 +81,12 @@ pub struct TrainArgs {
     /// Number of optimizer updates.
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
     steps: u32,
+    /// Save intermediate training state every N optimizer steps.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    save_every: Option<u32>,
+    /// Continue an interrupted run from a local training state file.
+    #[arg(long)]
+    resume_from: Option<PathBuf>,
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     batch_size: u32,
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
@@ -84,6 +96,12 @@ pub struct TrainArgs {
     sequence_length: u32,
     #[arg(long, default_value_t = 0.0001)]
     learning_rate: f64,
+    /// Learning-rate schedule after warmup.
+    #[arg(long, default_value = "constant", value_parser = ["constant", "linear", "cosine"])]
+    lr_schedule: String,
+    /// Optimizer steps to ramp up from zero.
+    #[arg(long, default_value_t = 0)]
+    warmup_steps: u32,
     /// Enable LoRA. Without a rank or an existing adapter, train full weights.
     #[arg(long, conflicts_with = "adapter", value_parser = clap::value_parser!(u32).range(1..))]
     lora_rank: Option<u32>,
@@ -110,6 +128,9 @@ pub struct EvalArgs {
     /// UTF-8 held-out evaluation corpus.
     #[arg(long)]
     corpus: PathBuf,
+    /// Tokenize in chunks and evaluate from a temporary memory-mapped file.
+    #[arg(long)]
+    disk_backed: bool,
     #[arg(long, default_value_t = 512, value_parser = clap::value_parser!(u32).range(2..))]
     sequence_length: u32,
 }
@@ -211,6 +232,10 @@ fn output_parent(path: &Path) -> Result<&Path> {
 
 pub fn train(args: TrainArgs) -> Result<()> {
     ensure!(
+        args.warmup_steps < args.steps,
+        "warmup must be shorter than training"
+    );
+    ensure!(
         args.learning_rate.is_finite() && args.learning_rate > 0.,
         "learning rate must be finite and positive"
     );
@@ -306,10 +331,22 @@ pub fn export(args: ExportArgs) -> Result<()> {
         .status()
         .context("starting llama.cpp GGUF converter")?;
     ensure!(status.success(), "GGUF conversion failed ({status})");
-    use std::io::Read;
-    let mut magic = [0; 4];
-    fs::File::open(&file)?.read_exact(&mut magic)?;
-    ensure!(&magic == b"GGUF", "converter did not produce a GGUF file");
+    // Use the converter's own GGUF reader to check tensor offsets and sizes before publication.
+    let validate = r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+from gguf import GGUFReader
+model = GGUFReader(sys.argv[2])
+if not model.tensors or "general.architecture" not in model.fields:
+    raise ValueError("GGUF lacks model tensors or architecture metadata")
+"#;
+    let status = Command::new(&args.python)
+        .args(["-c", validate])
+        .arg(args.converter.with_file_name("gguf-py"))
+        .arg(&file)
+        .status()
+        .context("starting GGUF validation")?;
+    ensure!(status.success(), "GGUF validation failed ({status})");
     fs::hard_link(&file, &args.output)
         .with_context(|| format!("publishing GGUF at {}", args.output.display()))?;
     Ok(())

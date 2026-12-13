@@ -161,6 +161,10 @@ fn load_weights(checkpoint: &Path) -> Result<HashMap<String, Tensor>> {
 
 fn initialize(config: Config, output: &Path) -> Result<()> {
     config.validate()?;
+    ensure!(
+        config.width > 1,
+        "layer normalization requires width >= 2 to retain input information"
+    );
     let variables = VarMap::new();
     Model::new(&config, builder(&variables), None)?;
     save_checkpoint(output, config, &tensors(&variables))
@@ -178,8 +182,10 @@ fn batch<'a>(
     length: usize,
 ) -> Result<(Tensor, Tensor)> {
     let capacity = count.checked_mul(length).context("batch is too large")?;
-    let mut inputs = Vec::with_capacity(capacity);
-    let mut targets = Vec::with_capacity(capacity);
+    let mut inputs = Vec::new();
+    let mut targets = Vec::new();
+    inputs.try_reserve_exact(capacity)?;
+    targets.try_reserve_exact(capacity)?;
     for window in windows {
         inputs.extend(window[..length].iter().copied().map(u32::from));
         targets.extend(window[1..].iter().copied().map(u32::from));
@@ -267,6 +273,13 @@ fn train(args: Train) -> Result<()> {
         model.merge_adapters(&mut weights)?;
     } else {
         weights = tensors(&variables);
+    }
+    for (name, tensor) in &weights {
+        let values = tensor.flatten_all()?.to_vec1::<f32>()?;
+        ensure!(
+            values.into_iter().all(f32::is_finite),
+            "non-finite weights in {name}"
+        );
     }
     save_checkpoint(&args.output, config, &weights)
 }

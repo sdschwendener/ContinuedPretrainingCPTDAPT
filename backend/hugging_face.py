@@ -1,5 +1,6 @@
 """Local Transformers and PEFT worker invoked by the Rust CLI."""
 
+import hashlib
 import json
 import math
 import os
@@ -7,6 +8,8 @@ import random
 import re
 import shutil
 import sys
+import tempfile
+from array import array
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -14,6 +17,7 @@ import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
+from transformers.optimization import get_scheduler
 
 
 def resolve_device(requested):
@@ -24,6 +28,17 @@ def resolve_device(requested):
     if requested == "mps" and not torch.backends.mps.is_available():
         raise ValueError("MPS was requested but is unavailable")
     return torch.device(requested)
+
+
+def checkpoint_hash(directory):
+    digest = hashlib.sha256()
+    metadata = {"config.json", "model.safetensors.index.json", "adapter_config.json"}
+    for path in sorted(Path(directory).iterdir()):
+        if path.suffix == ".safetensors" or path.name in metadata:
+            digest.update(path.name.encode())
+            with path.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()
 
 
 def load_model(job, training, *, merging=False):
@@ -44,11 +59,24 @@ def load_model(job, training, *, merging=False):
     if adapter and not (adapter / "adapter_model.safetensors").is_file():
         raise ValueError("--adapter must contain adapter_model.safetensors")
     revision = job["revision"]
-    if adapter and not revision and not Path(base).is_dir():
+    pinned = None
+    expected_hash = None
+    if adapter and not job["allow_base_mismatch"]:
         with (adapter / "adapter_config.json").open(encoding="utf-8") as stream:
             adapter_config = json.load(stream)
-        if adapter_config.get("base_model_name_or_path") == base:
-            revision = adapter_config.get("revision")
+        expected = adapter_config.get("base_model_name_or_path")
+        if expected and Path(expected).resolve() != Path(base).resolve():
+            raise ValueError(f"adapter expects base {expected!r}, got {base!r}. Check --model or use --allow-base-mismatch")
+        pinned = adapter_config.get("revision")
+        revision = revision or pinned
+        if (adapter / "base.sha256").is_file():
+            expected_hash = (adapter / "base.sha256").read_text().strip()
+
+    record_base = training and (lora or job["save_every"] or job["resume_from"])
+    if Path(base).is_dir() and (expected_hash is not None or record_base):
+        job["base_sha256"] = checkpoint_hash(base)
+    if expected_hash is not None and expected_hash != job.get("base_sha256"):
+        raise ValueError("base checkpoint contents changed since adapter training")
 
     options = {
         "revision": revision,
@@ -56,6 +84,10 @@ def load_model(job, training, *, merging=False):
         "trust_remote_code": False,
     }
     config = AutoConfig.from_pretrained(base, **options)
+    options["revision"] = getattr(config, "_commit_hash", None) or revision
+    job["revision"] = options["revision"]
+    if pinned and pinned not in (revision, options["revision"]):
+        raise ValueError(f"adapter expects revision {pinned!r}, got {revision!r}")
     stored_quant = getattr(config, "quantization_config", None)
     if stored_quant is not None:
         if hasattr(stored_quant, "to_dict"):
@@ -97,6 +129,17 @@ def load_model(job, training, *, merging=False):
         tokenizer_source = adapter
         tokenizer_options["revision"] = None
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_source, **tokenizer_options)
+    if len(tokenizer) <= len(tokenizer.all_special_ids):
+        raise ValueError("no vocabulary beyond special tokens. Supply --tokenizer")
+    if tokenizer_source != base:
+        try:
+            original = AutoTokenizer.from_pretrained(base, **options)
+        except (OSError, ValueError):
+            original = None
+        if original is None or len(original) <= len(original.all_special_ids):
+            print("Base tokenizer unavailable. Cannot compare token IDs.", file=sys.stderr)
+        elif original.get_vocab() != tokenizer.get_vocab():
+            raise ValueError("tokenizer token-to-ID mapping differs from the base model")
 
     # Keep FP32 parameters and optimizer states for full AdamW training.
     # CUDA autocast below still runs eligible operations in BF16.
@@ -145,7 +188,9 @@ def load_model(job, training, *, merging=False):
         from peft import LoraConfig, PeftModel, TaskType, get_peft_model
 
         if adapter:
-            model = PeftModel.from_pretrained(model, adapter, is_trainable=training, local_files_only=True)
+            model = PeftModel.from_pretrained(
+                model, adapter, is_trainable=training, local_files_only=True, strict_adapter_check="error"
+            )
         else:
             targets = lora_targets(model, config, text_config, job["lora_targets"])
             rank = job["lora_rank"]
@@ -156,9 +201,17 @@ def load_model(job, training, *, merging=False):
                     r=rank,
                     lora_alpha=job["lora_alpha"] or rank,
                     target_modules=targets,
-                    revision=getattr(config, "_commit_hash", None) or revision,
                 ),
             )
+            for suffix in job["lora_targets"]:
+                if suffix != "all-linear" and not any(
+                    name == suffix or name.endswith("." + suffix) for name in model.targeted_module_names
+                ):
+                    raise ValueError(f"unmatched LoRA target: {suffix!r}")
+        if training:
+            peft_config = model.peft_config["default"]
+            peft_config.base_model_name_or_path = str(Path(base).resolve()) if Path(base).is_dir() else base
+            peft_config.revision = options["revision"]
     if use_nf4:
         print("quantization=nf4")
     print(f"model_type={config.model_type} device={device} precision={'bf16' if bf16 else 'fp32'}")
@@ -191,25 +244,39 @@ def lora_targets(model, config, text_config, requested):
         and name.startswith(tuple(prefixes))
         and (requested is None or any(name == suffix or name.endswith("." + suffix) for suffix in requested))
     ]
-    for suffix in requested or ():
-        if not any(name == suffix or name.endswith("." + suffix) for name in names):
-            raise ValueError(f"LoRA target {suffix!r} matches no linear layer in the text stack")
     if not names:
         raise ValueError("no requested LoRA linear layers match the text stack")
     return "(?:" + "|".join(re.escape(name) for name in names) + ")"
 
 
-def read_tokens(tokenizer, corpus):
-    text = Path(corpus).read_text(encoding="utf-8")
-    tokens = tokenizer(text, add_special_tokens=False, return_attention_mask=False, verbose=False)["input_ids"]
+def read_tokens(tokenizer, job, vocab_size):
+    def encode(text):
+        return tokenizer(text, add_special_tokens=False, return_attention_mask=False, verbose=False)["input_ids"]
+
+    corpus = Path(job["corpus"])
+    if job["disk_backed"]:
+        with corpus.open(encoding="utf-8") as source, tempfile.NamedTemporaryFile() as cache:
+            while lines := source.readlines(1 << 20):
+                array("q", encode("".join(lines))).tofile(cache)
+            cache.flush()
+            tokens = torch.from_file(cache.name, size=cache.tell() // 8, dtype=torch.long)
+    else:
+        tokens = torch.tensor(encode(corpus.read_text(encoding="utf-8")), dtype=torch.long)
     if len(tokens) < 2:
         raise ValueError("corpus must tokenize to at least two tokens")
-    return torch.tensor(tokens, dtype=torch.long)
+    low, high = torch.aminmax(tokens)
+    if low < 0 or high >= vocab_size:
+        raise ValueError("corpus contains token IDs outside the model vocabulary")
+    return tokens
 
 
 def objective(model, batch, device, bf16):
     batch = batch.to(device)
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
+        if not model.training:
+            # MoE training loss can include an auxiliary router penalty.
+            logits = model(input_ids=batch[:, :-1], use_cache=False).logits
+            return torch.nn.functional.cross_entropy(logits.float().flatten(0, 1), batch[:, 1:].flatten())
         loss = model(input_ids=batch, labels=batch, use_cache=False).loss
     if loss is None:
         raise ValueError("model did not return a causal language modeling loss")
@@ -222,12 +289,13 @@ def train(job, output):
     rank = dist.get_rank() if distributed else 0
     sampler = random.Random(job["seed"] + rank)
     model, tokenizer, device, bf16 = load_model(job, training=True)
-    tokens = read_tokens(tokenizer, job["corpus"])
+    tokens = read_tokens(tokenizer, job, model.get_input_embeddings().num_embeddings)
     length = min(job["sequence_length"], len(tokens))
     if job["gradient_checkpointing"]:
         model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
     model.train()
-    trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    parameters = {name: p for name, p in model.named_parameters() if p.requires_grad}
+    trainable = list(parameters.values())
     if not trainable:
         raise ValueError("model has no trainable parameters")
     print(f"trainable_parameters={sum(p.numel() for p in trainable)} sequence_length={length}")
@@ -238,9 +306,40 @@ def train(job, output):
             model, device_ids=[device.index] if device.type == "cuda" else None,
             find_unused_parameters=True, broadcast_buffers=False,
         )
+        torch.manual_seed(job["seed"] + rank)
     optimizer = torch.optim.AdamW(trainable, lr=job["learning_rate"])
+    schedule = job["lr_schedule"]
+    if schedule == "constant" and job["warmup_steps"]:
+        schedule = "constant_with_warmup"
+    scheduler = get_scheduler(schedule, optimizer, job["warmup_steps"], job["steps"])
     accumulation = job["gradient_accumulation"]
-    for step in range(1, job["steps"] + 1):
+    start = 0
+    if job["save_every"] or job["resume_from"]:
+        settings = {k: v for k, v in job.items() if k not in {"output", "save_every", "resume_from"}}
+        settings["tokens_sha256"] = hashlib.sha256(tokens.numpy()).hexdigest()
+        settings["runtime"] = (device.type, bf16)
+        if job["adapter"]:
+            settings["adapter_sha256"] = checkpoint_hash(job["adapter"])
+        accelerator = getattr(torch, device.type) if device.type != "cpu" else None
+    if job["resume_from"]:
+        state = torch.load(job["resume_from"], map_location="cpu", weights_only=True, mmap=True)
+        if state["settings"] != settings or list(state["weights"]) != list(parameters):
+            raise ValueError("resume requires the original checkpoint, corpus and training settings")
+        if not 0 < state["step"] < job["steps"] or state["step"] != state["scheduler"]["last_epoch"]:
+            raise ValueError("invalid training checkpoint step")
+        for name, parameter in parameters.items():
+            parameter.detach().copy_(state["weights"][name])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        sampling, cpu_rng, device_rng = state["rng"][rank]
+        sampler.setstate(sampling)
+        torch.set_rng_state(cpu_rng)
+        if accelerator:
+            accelerator.set_rng_state(device_rng)
+        start = state["step"]
+        del state
+
+    for step in range(start + 1, job["steps"] + 1):
         optimizer.zero_grad(set_to_none=True)
         total = 0.0
         for microstep in range(accumulation):
@@ -258,13 +357,36 @@ def train(job, output):
             raise ValueError("no trainable parameters received gradients from the text loss")
         torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0, error_if_nonfinite=True)
         optimizer.step()
+        lr = scheduler.get_last_lr()[0]
+        scheduler.step()
         if step == 1 or step % 10 == 0 or step == job["steps"]:
             mean = torch.tensor(total / accumulation, device=device)
             if distributed:
                 dist.all_reduce(mean)
                 mean /= dist.get_world_size()
             if rank == 0:
-                print(f"step={step} loss={mean.item():.6f}")
+                print(f"step={step} loss={mean.item():.6f} lr={lr:.6g}")
+        final = step == job["steps"]
+        checkpoint = job["save_every"] and step % job["save_every"] == 0 and not final
+        if final or checkpoint:
+            torch.nn.utils.get_total_norm(trainable, error_if_nonfinite=True)
+        if checkpoint:
+            rng = (sampler.getstate(), torch.get_rng_state(), accelerator.get_rng_state() if accelerator else None)
+            states = [rng] * job["processes"]
+            if distributed:
+                dist.all_gather_object(states, rng)
+            if rank == 0:
+                # Link only a complete file outside the disposable output staging directory.
+                target = f"{Path(job['output'])}.step-{step}.pt"
+                state = dict(
+                    step=step, settings=settings, rng=states, weights=parameters,
+                    optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),
+                )
+                with tempfile.NamedTemporaryFile(dir=output) as temporary:
+                    torch.save(state, temporary)
+                    temporary.flush()
+                    os.link(temporary.name, target)
+                print(f"saved={target}", flush=True)
 
     if rank != 0:
         return
@@ -277,6 +399,8 @@ def train(job, output):
 def save(model, tokenizer, output, job):
     model.save_pretrained(output, safe_serialization=True)
     tokenizer.save_pretrained(output)
+    if job.get("base_sha256") and (Path(output) / "adapter_config.json").is_file():
+        (Path(output) / "base.sha256").write_text(job["base_sha256"])
     if (Path(output) / "config.json").is_file() and getattr(model.config, "vision_config", None):
         # Tokenizer serialization excludes the image/video preprocessing settings.
         from transformers.utils import cached_file
@@ -299,7 +423,7 @@ def merge(job, output):
 def evaluate(job):
     model, tokenizer, device, bf16 = load_model(job, training=False)
     model.eval()
-    tokens = read_tokens(tokenizer, job["corpus"])
+    tokens = read_tokens(tokenizer, job, model.get_input_embeddings().num_embeddings)
     length = job["sequence_length"]
     count = len(tokens) - 1
     total = 0.0

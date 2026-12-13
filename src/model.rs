@@ -20,8 +20,14 @@ impl Config {
             self.width > 0 && self.heads > 0 && self.width.is_multiple_of(self.heads),
             "width must be positive and divisible by the number of heads"
         );
-        ensure!(self.width.checked_mul(4).is_some(), "width is too large");
         ensure!(self.layers > 0, "at least one layer is required");
+        let max_elements = isize::MAX as usize / size_of::<f32>();
+        ensure!(
+            self.context <= max_elements / self.context / self.heads
+                && self.context <= max_elements / self.width
+                && self.width <= max_elements / self.width / 4 / self.layers,
+            "model dimensions exceed addressable tensor sizes"
+        );
         Ok(())
     }
 }
