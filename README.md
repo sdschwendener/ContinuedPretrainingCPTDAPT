@@ -1,231 +1,100 @@
-# Continued pretraining and domain adaptation
+# cpt-dapt
 
-A Rust CLI for next-token continued pretraining (CPT) and domain-adaptive
-pretraining (DAPT). Both use the same causal language-modeling objective.
-Use general or mixed text for CPT and domain text for DAPT. Training starts
-from a checkpoint and supports full-parameter updates or LoRA.
+`cpt-dapt` is a Rust CLI for continuing language model training on plain text.
+Use a broad mix of text for **continued pretraining (CPT)** or a specialized
+corpus such as technical manuals for **domain-adaptive pretraining (DAPT)**.
 
-The Rust CLI provides two training backends. The native Candle backend uses
-a byte-level decoder-only Transformer on CPU. The Hugging Face backend uses
-a local Python worker with Transformers, PyTorch, and PEFT to load model
-architectures, tokenize text, and train on CPU or an accelerator. Both
-backends start a fresh AdamW optimizer and read the corpus into memory.
+The trainer samples passages and teaches the model to predict the next token.
+By default, AdamW updates all model weights. **Low-rank adaptation (LoRA)**
+freezes those weights and trains a small adapter you can save separately or
+merge into the base model.
 
-## Build and validate
+## Build
 
-Install Rust with rustup. The repository pins the toolchain.
+Install [Rust via rustup](https://rustup.rs/), then build from the repository root.
 
 ```sh
 cargo build --locked --release
-cargo test --locked
+export PATH="$PWD/target/release:$PATH"
 ```
 
-## Train and evaluate a native model
+## Adapt a Hugging Face model
 
-Place the training and held-out evaluation text in separate files. Keep
-evaluation text out of both training corpora. For a local experiment, create
-a native starting checkpoint and train it on general text first. If you
-already have a trained native checkpoint, start directly from that checkpoint.
+The CLI runs a local Python worker using PyTorch, Transformers and PEFT.
+For CUDA, replace the CPU install below with the matching
+[PyTorch 2.9.1 wheel](https://pytorch.org/get-started/previous-versions/).
 
 ```sh
-cargo run --locked --release -- init --output runs/initial
-cargo run --locked --release -- train --checkpoint runs/initial \
-  --corpus general.txt --output runs/base --steps 100
-
-# Domain adaptation with full-parameter updates
-cargo run --locked --release -- train --checkpoint runs/base \
-  --corpus domain.txt --output runs/domain-full --steps 100
-
-# Domain adaptation with LoRA
-cargo run --locked --release -- train --checkpoint runs/base \
-  --corpus domain.txt --output runs/domain-lora --steps 100 \
-  --lora-rank 8 --lora-alpha 16
-
-cargo run --locked --release -- eval --checkpoint runs/domain-lora \
-  --corpus domain-heldout.txt
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1
+python -m pip install -r backend/requirements.txt
 ```
 
-Without `--lora-rank`, AdamW updates all weights. With it, the base is
-frozen and AdamW updates low-rank matrices on the query, key, value, and
-output attention projections in each block. The saved checkpoint merges the
-trained deltas into those projections and can be evaluated or used as the
-input for another training run. Output directories must be new.
-
-Training samples contiguous byte windows and predicts the next byte at each
-position. Evaluation processes the entire held-out corpus in context-sized
-windows, reports mean loss in nats per byte, and computes byte perplexity.
-Use identical data and model context when comparing evaluation runs.
-
-## Train a Hugging Face model
-
-Use Python 3.12 and install the PyTorch 2.9.1 build appropriate for the
-machine. The following example uses the CPU wheel. For CUDA, select the
-matching PyTorch wheel from the PyTorch install instructions.
+- **Model** — Put `config.json`, the tokenizer and SafeTensors weights in
+  `./model`, or set `base` to a Hub ID such as `Qwen/Qwen3.5-9B`. Start small on CPU.
+- **Data** — Use separate UTF-8 files for training (`domain.txt`) and evaluation
+  (`heldout.txt`). Keep the evaluation text out of training.
+- **Output** — Choose a new directory for each run.
 
 ```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1
-.venv/bin/python -m pip install -r backend/requirements.txt
-cargo build --locked --release
+base=./model
+
+# Measure the base model.
+cpt-dapt hf-eval --model "$base" --corpus heldout.txt --sequence-length 128
+
+# Train and save a LoRA adapter.
+cpt-dapt hf-train --model "$base" --corpus domain.txt --output runs/domain \
+  --lora-rank 8 --sequence-length 128 --steps 20 --save-every 10
+
+# Measure the adapted model on the same text.
+cpt-dapt hf-eval --model "$base" --adapter runs/domain \
+  --corpus heldout.txt --sequence-length 128
 ```
 
-Use a Hugging Face repository ID or a local directory with `config.json`,
-the tokenizer, and floating-point or bitsandbytes NF4 SafeTensors weights. Sharded checkpoints
-are supported. For gated repositories, authenticate using Hugging Face's
-normal login or `HF_TOKEN` mechanism after receiving access. Use
-`--revision <commit>` to pin Hub weights and `--offline` for local or cached
-checkpoints. Checkpoints that require executing custom Hub code are outside
-this backend's support.
+Lower held-out loss and perplexity mean better next-token predictions on that
+text. Keep the tokenizer and sequence length fixed when comparing runs.
+
+For **full training**, omit `--lora-rank 8` and evaluate with `--model runs/domain`.
+For **LoRA**, keep the original base. The CLI checks it when loading the adapter.
+Use `hf-merge` to create a standalone SafeTensors checkpoint.
 
 ```sh
-bin=target/release/cpt-dapt
-py=.venv/bin/python
-base=Qwen/Qwen3.5-9B
-
-# Text-only domain adaptation on a BF16-capable CUDA machine.
-"$bin" hf-train --python "$py" --model "$base" --corpus domain.txt \
-  --output runs/qwen-lora --device cuda --precision bf16 \
-  --sequence-length 512 --steps 100 --gradient-accumulation 8 \
-  --lora-rank 8 --lora-alpha 16 --gradient-checkpointing
-
-"$bin" hf-eval --python "$py" --model "$base" --adapter runs/qwen-lora \
-  --corpus domain-heldout.txt --device cuda --sequence-length 512
-
-# Start with a smaller model for full-parameter training.
-"$bin" hf-train --python "$py" --model /path/to/local-model \
-  --corpus domain.txt --output runs/domain-full --offline
+cpt-dapt hf-merge --model "$base" --adapter runs/domain --output runs/merged
 ```
 
-For plain CPT use a general or mixed corpus in the same command. The input
-is UTF-8 text and the original model tokenizer defines the tokens. Use the
-same tokenizer, evaluation text, and sequence length when comparing evaluation
-loss or token perplexity between checkpoints. Perplexities from different
-tokenizers are generally incomparable.
+## Hugging Face options
 
-`hf-train` uses a constant learning rate by default. Use `--lr-schedule linear`
-or `--lr-schedule cosine` for decay. Optional `--warmup-steps` counts optimizer
-steps and must be smaller than `--steps`.
-
-The CLI checks an adapter's recorded base and revision. Use `--allow-base-mismatch`
-for an intentional transfer, such as loading a separately packed NF4 copy.
-New local adapters also record a SHA-256 digest of the base config and weights.
-Checking it reads the local weights once more when loading the adapter.
-Replacement tokenizers must match the base token-to-ID mapping when available.
-
-LoRA saves a PEFT adapter by default. Use `--adapter` to evaluate it or
-continue training it against the original base. Default LoRA targets are
-linear modules, scoped to the text stack for multimodal models. Set
-`--lora-targets q_proj,v_proj` to narrow the selection for a compatible
-architecture. Expert weights stored as bare parameters are outside the
-default LoRA targets. Full training uses FP32 parameters and AdamW states
-with optional CUDA BF16 autocast. LoRA can load a frozen base in BF16 on CUDA.
-Training defaults to one process. Set `--processes N` for single-node data
-parallelism with one copy of the model per worker. CUDA workers use one
-visible GPU each and synchronize gradients with NCCL. CPU workers use
-Gloo. Effective batch size is `batch-size × gradient-accumulation × processes`.
-Each worker samples windows independently. The CLI publishes the final model
-after all workers succeed. Each GPU must fit its own model and activations.
-
-### Long runs
-
-For example, `--steps 500 --save-every 100 --output runs/domain` saves
-`runs/domain.step-100.pt` through `runs/domain.step-400.pt`. After an interruption,
-repeat the command with `--resume-from runs/domain.step-400.pt` using the latest
-completed step. Keep the same inputs, worker count, training settings and total
-steps. Each file contains trainable weights, AdamW, scheduler and per-worker
-random state. Only load trusted local files. Budget disk space for each snapshot,
-especially for full training. Existing snapshots are never overwritten.
-
-For large corpora, `--disk-backed` on `hf-train` and `hf-eval` tokenizes groups
-of complete lines into a temporary memory-mapped file per worker (8 bytes per
-token). Very long lines still need to fit in memory. Tokenization can differ
-at chunk boundaries, so keep this setting consistent when comparing scores.
-
-### Four-bit LoRA on Qwen3.5
-
-Install the optional NF4 backend in the Python environment that will run
-training. To adapt Qwen3.5-9B on two CUDA GPUs from floating-point weights:
-
-```sh
-"$py" -m pip install bitsandbytes==0.49.2
-"$bin" hf-train --python "$py" --model "$base" --corpus domain.txt \
-  --output runs/qwen-qlora --device cuda --precision bf16 --processes 2 \
-  --load-in-4bit --lora-rank 8 --gradient-checkpointing
-"$bin" hf-eval --python "$py" --model "$base" --adapter runs/qwen-qlora \
-  --corpus domain-heldout.txt --device cuda --precision bf16 --load-in-4bit
-```
-
-`--load-in-4bit` quantizes eligible linear weights to NF4 at load time.
-For Qwen3.5 it leaves the vision tower and output head in floating point.
-A checkpoint already packed in bitsandbytes NF4 uses its stored settings
-automatically. QLoRA writes a PEFT adapter. For a merged model or GGUF,
-run `hf-merge` with the adapter and the original floating-point base.
-The merged model can produce slightly different logits from NF4 inference.
-
-### Architecture compatibility
-
-The backend uses the installed Transformers version's model registry.
-The offline smoke suite uses the following **tiny generated checkpoints**
-to exercise the family-specific code paths. Original published weights,
-tokenizers, and large CUDA runs require separate verification.
-
-| Publisher family | Architecture exercised by the smoke suite |
+| Goal | How |
 | --- | --- |
-| Meta | Llama |
-| Microsoft | Phi-3 |
-| Google | Gemma 3 text |
-| Alibaba | Qwen3.5 conditional generation, text-only |
-| DeepSeek | DeepSeek V3 with routed experts |
-| MoonshotAI | Kimi K2.5 conditional generation, text-only |
-| Mistral | Mistral and Mixtral |
+| Resume an interrupted run | If step 10 completed, repeat the training command with `--resume-from runs/domain.step-10.pt`. Keep the inputs and settings unchanged. Only load trusted snapshots. |
+| Reduce RAM use | Add `--disk-backed` to training and evaluation. Each worker stores tokens in a temporary file. Chunk boundaries can affect tokenization. |
+| Reduce GPU memory use | Use `--gradient-checkpointing`. For 4-bit NF4 LoRA, install `bitsandbytes==0.49.2` and add `--load-in-4bit`. Merge against the floating-point base. |
+| Use multiple GPUs | Set `--device cuda --processes 2` for two GPUs. Each GPU must fit a model replica. |
+| Export GGUF | Run `cpt-dapt export-gguf --help` for the llama.cpp converter options. GGUF is export-only. |
 
-Other upstream causal or image-text generation architectures can use the
-same loader when they accept text-only causal labels and floating-point
-SafeTensors. Published low-precision formats such as FP8 or INT4 may
-require a compatible floating-point checkpoint or prior conversion.
-The supported packed training format is bitsandbytes NF4 for LoRA.
+## Native Rust experiment
 
-### Export GGUF
-
-Use a llama.cpp checkout whose converter supports the target architecture
-and install its converter dependencies in the selected Python environment.
-For a LoRA run, merge the adapter first. Full training outputs can go
-directly to the converter.
+Train a small byte-level Transformer on CPU with Candle, using just Rust and
+the two text files. Native LoRA runs save merged weights.
 
 ```sh
-"$bin" hf-merge --python "$py" --model "$base" --adapter runs/qwen-lora \
-  --output runs/qwen-merged
-"$bin" export-gguf --python "$py" --checkpoint runs/qwen-merged \
-  --converter /path/to/llama.cpp/convert_hf_to_gguf.py \
-  --output runs/qwen.gguf --outtype f16
+cpt-dapt init --output runs/initial
+cpt-dapt train --checkpoint runs/initial --corpus domain.txt --steps 20 --output runs/native
+cpt-dapt eval --checkpoint runs/native --corpus heldout.txt
 ```
 
-GGUF is an export format in this project. Train from the corresponding
-Hugging Face SafeTensors checkpoint if you need to continue pretraining a
-model that also ships in GGUF.
+## Compatibility and tests
 
-### Run the offline Hugging Face smoke suite
+The [offline smoke suite](tests/hf_smoke.py) exercises tiny Llama, Phi-3,
+Gemma 3, Qwen3.5, DeepSeek V3, Kimi K2.5, Mistral and Mixtral checkpoints.
+Training is text-only. Support depends on the installed Transformers version.
+Full-size weights and CUDA runs need separate verification.
 
 ```sh
-cargo build --locked
-.venv/bin/python tests/hf_smoke.py
+cargo test --locked
+python tests/hf_smoke.py --binary target/release/cpt-dapt qwen
 ```
 
-Pass family names to run a subset, or use `--converter /path/to/convert_hf_to_gguf.py llama`
-to include a Llama GGUF export. Add `--llama-simple /path/to/llama-simple`
-to run the exported model in llama.cpp. After installing bitsandbytes,
-use `tests/hf_smoke.py --processes 2 --nf4 qwen` with the same Python
-interpreter to test two workers, QLoRA, packed NF4 reload, and adapter merging.
-
-For the Qwen3.5-9B architecture, each repeating group contains three gated
-delta-network blocks followed by one full-attention block. The linear
-attention blocks use a fused QKV input projection (`in_proj_qkv`), while
-full attention uses separate projections such as `q_proj`. For LoRA on both
-attention mechanisms, use the default text-stack targets or specify, for
-example, `--lora-targets in_proj_qkv,q_proj`. The image encoder stays outside
-the text adapter. CUDA loads weights directly onto the selected device.
-
-To exercise this path with a small sharded checkpoint on a CUDA host, run
-`.venv/bin/python tests/hf_smoke.py --device cuda qwen` after building the CLI.
-The test checks updates in both attention mechanisms and compares the vision
-weights before and after adapter merging.
+Omit `qwen` to test all eight architectures. Use `cpt-dapt hf-train --help`
+for the full list of training options.
